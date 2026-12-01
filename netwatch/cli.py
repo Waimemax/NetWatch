@@ -1,8 +1,9 @@
 """Command-line interface (spec 10.2, 12).
 
-Commands so far: `validate` (check input, no network) and `scan` (TCP connect
-scan of one host). A command is not advertised until it is implemented and
-tested; later milestones add discover, compare and history.
+Commands so far: `validate` (check input, no network), `scan` (TCP connect
+scan of one host) and `discover` (find responding hosts on a network). A
+command is not advertised until it is implemented and tested; later
+milestones add compare and history.
 """
 
 from __future__ import annotations
@@ -14,6 +15,13 @@ from typing import Optional, Sequence
 
 from config import DEFAULT_SETTINGS
 from . import __version__
+from .discovery import (
+    DISCOVERY_PORTS,
+    DISCOVERY_TIMEOUT,
+    DiscoveryInterrupted,
+    DiscoveryResult,
+    discover_hosts,
+)
 from .models import PortResult, PortState
 from .port_scanner import ScanInterrupted, scan_ports
 from .service_detector import get_service_hint
@@ -27,6 +35,7 @@ from .validator import (
 )
 
 EXIT_OK = 0
+EXIT_CANCELLED = 1
 EXIT_INVALID_INPUT = 2
 EXIT_INTERRUPTED = 130
 
@@ -74,6 +83,20 @@ def build_parser() -> argparse.ArgumentParser:
     scan.add_argument("--timeout", metavar="SECONDS", help=f"per-connection timeout (default {DEFAULT_SETTINGS.default_timeout:g})")
     scan.add_argument("--workers", metavar="N", help=f"concurrent workers (default {DEFAULT_SETTINGS.default_workers})")
     scan.add_argument("--show-all", action="store_true", help=f"list every port, not just open ones (automatic for {FULL_LISTING_LIMIT} ports or fewer)")
+
+    discover = sub.add_parser(
+        "discover",
+        help="find responding hosts on a network",
+        description="Find hosts that answer on an authorized IPv4 network using ordinary TCP "
+                    "connection attempts and the operating system's ARP table. No special "
+                    "privileges are needed. Silent hosts are not listed.",
+        epilog="Example: python main.py discover --network 192.168.10.0/24\n" + SAFE_USE_NOTICE,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    discover.add_argument("--network", metavar="CIDR", required=True, help="IPv4 address or CIDR range (e.g. 192.168.10.0/24)")
+    discover.add_argument("--timeout", metavar="SECONDS", help=f"per-probe timeout (default {DISCOVERY_TIMEOUT:g})")
+    discover.add_argument("--workers", metavar="N", help=f"concurrent workers (default {DEFAULT_SETTINGS.default_workers})")
+    discover.add_argument("--yes", action="store_true", help="confirm a large range without prompting")
     return parser
 
 
@@ -161,6 +184,68 @@ def _run_scan(args: argparse.Namespace) -> int:
 
 
 # --------------------------------------------------------------------------
+# discover
+# --------------------------------------------------------------------------
+
+def _confirm(question: str) -> bool:
+    """Ask the user a yes/no question. Refuses outright when there is no terminal."""
+    if not sys.stdin.isatty():
+        raise ValidationError(
+            "This range needs confirmation but no terminal is available. "
+            "Re-run interactively, or pass --yes if you are authorized to scan it."
+        )
+    try:
+        return input(question).strip().lower() in ("y", "yes")
+    except EOFError:
+        return False
+
+
+def _print_discovery(result: DiscoveryResult, host_total: int) -> None:
+    if result.observations:
+        print(f"{'IP ADDRESS':<17}{'MAC ADDRESS':<20}{'METHOD':<24}EVIDENCE")
+        for obs in result.observations:
+            print(f"{str(obs.ip_address):<17}{obs.mac_address or '-':<20}{obs.method:<24}{obs.evidence}")
+    else:
+        print("No responding hosts were observed.")
+    print(f"\nObserved {len(result.observations)} host(s) after probing {result.hosts_probed} of {host_total}.")
+    if not result.arp_available:
+        print("Note: the OS ARP table could not be read, so only TCP evidence was used.")
+
+
+def _run_discover(args: argparse.Namespace) -> int:
+    target = parse_network(args.network)
+    if target.needs_confirmation and not args.yes:
+        question = (f"{target.network} contains {target.host_count:,} hosts. "
+                    "Scan it? You must be authorized to do so. [y/N] ")
+        if not _confirm(question):
+            print("Cancelled; nothing was scanned.")
+            return EXIT_CANCELLED
+
+    timeout = parse_timeout(args.timeout) if args.timeout is not None else DISCOVERY_TIMEOUT
+    workers = parse_workers(args.workers) if args.workers is not None else DEFAULT_SETTINGS.default_workers
+    ports = ", ".join(str(p) for p in DISCOVERY_PORTS)
+    print(f"Discovering hosts on {target.network} - {target.host_count:,} host(s), "
+          f"probe ports {ports}, timeout {timeout:g}s, {workers} worker(s)")
+    print("Reminder: scan only networks you are authorized to test.\n")
+
+    started = time.perf_counter()
+    interrupted = False
+    try:
+        result = discover_hosts(target.network, timeout, workers, confirmed=True)
+    except DiscoveryInterrupted as stop:
+        result, interrupted = stop.partial_result, True
+    elapsed = time.perf_counter() - started
+
+    if interrupted:
+        print("\nInterrupted - showing the hosts found so far.\n", file=sys.stderr)
+    _print_discovery(result, target.host_count)
+    print(f"Duration: {elapsed:.2f} s")
+    print("Note: hosts not listed were NOT observed. They may be offline, or simply not answer")
+    print("      these probes, so absence from this list is not proof that a host is absent.")
+    return EXIT_INTERRUPTED if interrupted else EXIT_OK
+
+
+# --------------------------------------------------------------------------
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = build_parser()
@@ -170,6 +255,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return _run_validate(args)
         if args.command == "scan":
             return _run_scan(args)
+        if args.command == "discover":
+            return _run_discover(args)
         parser.error(f"unknown command {args.command!r}")  # pragma: no cover
     except ValidationError as error:
         print(f"error: {error}", file=sys.stderr)
